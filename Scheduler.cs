@@ -9,6 +9,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 using Lunarium.Scheduler.Models;
 using Lunarium.Scheduler.Interfaces;
+using Lunarium.Scheduler.Internal;
 
 namespace Lunarium.Scheduler;
 
@@ -23,6 +24,11 @@ public class LunariumScheduler : IAsyncDisposable
     private bool _isRunning = false;
     private readonly object _lock = new();
     private CancellationTokenSource? _globalCancellationTokenSource;
+
+    /// <summary>
+    /// 按组名共享的互斥门, 未设置组名的任务不会使用
+    /// </summary>
+    private readonly Dictionary<string, JobGroupGate> _groupGates = new();
 
     #region 构造函数
 
@@ -66,55 +72,24 @@ public class LunariumScheduler : IAsyncDisposable
     public void Schedule<TJob>(string cronExpression, string? name = null, TimeZoneInfo? timeZone = null)
         where TJob : IJob
     {
-        // 创建任务信息对象
-        var scheduledJob = new ScheduledJob(
-            typeof(TJob),
-            cronExpression,
-            name,
-            timeZone
-        );
+        RegisterJob(typeof(TJob), cronExpression, name, timeZone, null, false);
+    }
 
-        // 线程安全地检查重复注册并添加
-        lock (_lock)
+    /// <summary>
+    /// 使用调度选项注册一个同步定时任务(可配置互斥组、优先级与占用策略)
+    /// </summary>
+    /// <typeparam name="TJob">任务类型, 必须实现 IJob</typeparam>
+    /// <param name="cronExpression">Cron 表达式</param>
+    /// <param name="options">任务调度选项</param>
+    public void Schedule<TJob>(string cronExpression, JobOptions options)
+        where TJob : IJob
+    {
+        if (options == null)
         {
-            // 同类型任务不允许重复注册(契约明确, 立即报错)
-            if (_jobs.Any(j => j.JobType == typeof(TJob)))
-            {
-                throw new ArgumentException(
-                    $"任务类型 {typeof(TJob).Name} 已注册, 不允许重复注册"
-                );
-            }
-
-            // 同名任务(不同类型)记录警告并忽略
-            if (_jobs.Any(j => j.Name == scheduledJob.Name))
-            {
-                _logger.LogWarning(
-                    "任务名称 {JobName} 已存在, 忽略本次注册",
-                    scheduledJob.Name
-                );
-                return;
-            }
-
-            _jobs.Add(scheduledJob);
+            throw new ArgumentNullException(nameof(options), "任务选项不能为 null");
         }
 
-        _logger.LogInformation(
-            "已注册任务: {JobName} (类型: {JobType}, Cron: {CronExpression}, 时区: {TimeZoneId})",
-            scheduledJob.Name,
-            typeof(TJob).Name,
-            cronExpression,
-            scheduledJob.TimeZone.Id
-        );
-
-        // 如果调度器已经启动, 立即为新任务创建调度
-        if (_isRunning && _globalCancellationTokenSource != null)
-        {
-            StartJobLoop(scheduledJob, _globalCancellationTokenSource.Token);
-            _logger.LogDebug(
-                "调度器正在运行, 立即为任务 {JobName} 创建调度",
-                scheduledJob.Name
-            );
-        }
+        RegisterJob(typeof(TJob), cronExpression, options.Name, options.TimeZone, options, false);
     }
 
     /// <summary>
@@ -127,51 +102,24 @@ public class LunariumScheduler : IAsyncDisposable
     public void ScheduleAsync<TJob>(string cronExpression, string? name = null, TimeZoneInfo? timeZone = null)
         where TJob : IAsyncJob
     {
-        // 创建任务信息对象
-        var scheduledJob = new ScheduledJob(
-            typeof(TJob),
-            cronExpression,
-            name,
-            timeZone
-        );
+        RegisterJob(typeof(TJob), cronExpression, name, timeZone, null, true);
+    }
 
-        // 线程安全地检查重复注册并添加
-        lock (_lock)
+    /// <summary>
+    /// 使用调度选项注册一个异步定时任务(可配置互斥组、优先级与占用策略)
+    /// </summary>
+    /// <typeparam name="TJob">任务类型, 必须实现 IAsyncJob</typeparam>
+    /// <param name="cronExpression">Cron 表达式</param>
+    /// <param name="options">任务调度选项</param>
+    public void ScheduleAsync<TJob>(string cronExpression, JobOptions options)
+        where TJob : IAsyncJob
+    {
+        if (options == null)
         {
-            // 同类型任务不允许重复注册(契约明确, 立即报错)
-            if (_jobs.Any(j => j.JobType == typeof(TJob)))
-            {
-                throw new ArgumentException(
-                    $"任务类型 {typeof(TJob).Name} 已注册, 不允许重复注册"
-                );
-            }
-
-            // 同名任务(不同类型)记录警告并忽略
-            if (_jobs.Any(j => j.Name == scheduledJob.Name))
-            {
-                _logger.LogWarning(
-                    "任务名称 {JobName} 已存在, 忽略本次注册",
-                    scheduledJob.Name
-                );
-                return;
-            }
-
-            _jobs.Add(scheduledJob);
+            throw new ArgumentNullException(nameof(options), "任务选项不能为 null");
         }
 
-        _logger.LogInformation(
-            "已注册异步任务: {JobName} (类型: {JobType}, Cron: {CronExpression}, 时区: {TimeZoneId})",
-            scheduledJob.Name,
-            typeof(TJob).Name,
-            cronExpression,
-            scheduledJob.TimeZone.Id
-        );
-
-        // 如果调度器已经启动, 立即为新任务创建调度
-        if (_isRunning && _globalCancellationTokenSource != null)
-        {
-            StartJobLoop(scheduledJob, _globalCancellationTokenSource.Token);
-        }
+        RegisterJob(typeof(TJob), cronExpression, options.Name, options.TimeZone, options, true);
     }
 
     /// <summary>
@@ -503,6 +451,7 @@ public class LunariumScheduler : IAsyncDisposable
                 job.LoopCancellationTokenSource?.Dispose();
             }
             _jobs.Clear();
+            _groupGates.Clear();
         }
 
         _logger.LogInformation("调度器资源已释放");
@@ -511,6 +460,108 @@ public class LunariumScheduler : IAsyncDisposable
     #endregion
 
     #region 私有方法 - 核心调度与执行逻辑
+
+    /// <summary>
+    /// 注册任务(统一入口)
+    /// </summary>
+    /// <param name="jobType">任务类型</param>
+    /// <param name="cronExpression">Cron 表达式</param>
+    /// <param name="name">任务名称(可选)</param>
+    /// <param name="timeZone">任务时区(可选)</param>
+    /// <param name="options">任务调度选项(可选)</param>
+    /// <param name="isAsync">是否为异步任务(仅用于日志)</param>
+    private void RegisterJob(
+        Type jobType,
+        string cronExpression,
+        string? name,
+        TimeZoneInfo? timeZone,
+        JobOptions? options,
+        bool isAsync)
+    {
+        // 创建任务信息对象(选项校验也在构造函数内完成)
+        var scheduledJob = new ScheduledJob(jobType, cronExpression, name, timeZone, options);
+
+        bool startImmediately;
+        CancellationToken loopCancellationToken = default;
+
+        // 线程安全地检查重复注册并添加
+        lock (_lock)
+        {
+            // 同类型任务不允许重复注册(契约明确, 立即报错)
+            if (_jobs.Any(j => j.JobType == jobType))
+            {
+                throw new ArgumentException(
+                    $"任务类型 {jobType.Name} 已注册, 不允许重复注册"
+                );
+            }
+
+            // 同名任务(不同类型)记录警告并忽略
+            if (_jobs.Any(j => j.Name == scheduledJob.Name))
+            {
+                _logger.LogWarning(
+                    "任务名称 {JobName} 已存在, 忽略本次注册",
+                    scheduledJob.Name
+                );
+                return;
+            }
+
+            _jobs.Add(scheduledJob);
+
+            // 如果调度器已经启动, 新任务需要立即创建调度
+            startImmediately = _isRunning && _globalCancellationTokenSource != null;
+            if (startImmediately)
+            {
+                loopCancellationToken = _globalCancellationTokenSource!.Token;
+            }
+        }
+
+        _logger.LogInformation(
+            "已注册{JobKind}任务: {JobName} (类型: {JobType}, Cron: {CronExpression}, 时区: {TimeZoneId})",
+            isAsync ? "异步" : string.Empty,
+            scheduledJob.Name,
+            jobType.Name,
+            cronExpression,
+            scheduledJob.TimeZone.Id
+        );
+
+        // 未设置互斥组时优先级与占用策略都不会生效, 提示可能是配置遗漏
+        if (scheduledJob.Group == null && scheduledJob.BusyPolicy != JobBusyPolicy.Ignore)
+        {
+            _logger.LogWarning(
+                "任务 {JobName} 设置了占用策略 {BusyPolicy} 但未设置互斥组, 该策略不会生效",
+                scheduledJob.Name,
+                scheduledJob.BusyPolicy
+            );
+        }
+
+        if (startImmediately)
+        {
+            StartJobLoop(scheduledJob, loopCancellationToken);
+            _logger.LogDebug(
+                "调度器正在运行, 立即为任务 {JobName} 创建调度",
+                scheduledJob.Name
+            );
+        }
+    }
+
+    /// <summary>
+    /// 获取指定名称的互斥门(不存在时创建)
+    /// </summary>
+    /// <param name="group">互斥组名</param>
+    /// <returns>互斥门</returns>
+    private JobGroupGate GetGroupGate(string group)
+    {
+        lock (_lock)
+        {
+            if (!_groupGates.TryGetValue(group, out var gate))
+            {
+                gate = new JobGroupGate();
+                _groupGates.Add(group, gate);
+            }
+
+            return gate;
+        }
+    }
 
     /// <summary>
     /// 启动任务的调度循环
@@ -622,15 +673,61 @@ public class LunariumScheduler : IAsyncDisposable
         // 检查任务是否正在运行
         if (!scheduledJob.TryBeginExecution())
         {
-            _logger.LogWarning(
-                "任务 {JobName} 仍在执行中, 跳过本次调度",
-                scheduledJob.Name
-            );
+            RecordSkip(scheduledJob, "上一次执行尚未结束");
             return;
         }
 
+        IDisposable? gateLease = null;
+
         try
         {
+            // 组内互斥: 同一互斥组内的任务不会同时执行, 高优先级任务可以越过低优先级任务
+            var group = scheduledJob.Group;
+
+            if (!string.IsNullOrEmpty(group))
+            {
+                var gate = GetGroupGate(group);
+                var gateResult = await gate
+                    .EnterAsync(
+                        scheduledJob.Priority,
+                        scheduledJob.BusyPolicy,
+                        scheduledJob.WaitTimeout,
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false);
+
+                switch (gateResult.Outcome)
+                {
+                    case JobGateOutcome.Acquired:
+                    case JobGateOutcome.NotHeld:
+                        gateLease = gateResult.Lease;
+                        break;
+
+                    case JobGateOutcome.Skipped:
+                        RecordSkip(
+                            scheduledJob,
+                            $"互斥组 {group} 中有优先级不低于当前任务的任务正在执行"
+                        );
+                        return;
+
+                    case JobGateOutcome.TimedOut:
+                        RecordSkip(
+                            scheduledJob,
+                            $"等待互斥组 {group} 空闲超时 ({scheduledJob.WaitTimeout})"
+                        );
+                        return;
+
+                    default:
+                        // 等待被取消(调度器停止或任务被移除), 本次调度直接结束
+                        _logger.LogDebug(
+                            "任务 {JobName} 等待互斥组 {Group} 时被取消",
+                            scheduledJob.Name,
+                            group
+                        );
+                        return;
+                }
+            }
+
             Task executionTask;
 
             // 根据任务类型创建执行任务
@@ -664,9 +761,28 @@ public class LunariumScheduler : IAsyncDisposable
         }
         finally
         {
+            // 先归还互斥门, 再复位执行状态
+            gateLease?.Dispose();
+
             // 无论任务是否启动、是否完成, 都确保执行状态复位
             scheduledJob.EndExecution();
         }
+    }
+
+    /// <summary>
+    /// 记录一次被跳过的调度
+    /// </summary>
+    /// <param name="scheduledJob">任务</param>
+    /// <param name="reason">跳过原因</param>
+    private void RecordSkip(ScheduledJob scheduledJob, string reason)
+    {
+        scheduledJob.RecordSkip(reason);
+
+        _logger.LogWarning(
+            "任务 {JobName} 本次调度被跳过: {Reason}",
+            scheduledJob.Name,
+            reason
+        );
     }
 
     /// <summary>
@@ -824,6 +940,21 @@ public class LunariumScheduler : IAsyncDisposable
     #region 私有方法 - 辅助工具
 
     /// <summary>
+    /// 获取占用策略的中文描述
+    /// </summary>
+    /// <param name="policy">占用策略</param>
+    /// <returns>中文描述</returns>
+    private static string DescribeBusyPolicy(JobBusyPolicy policy)
+    {
+        return policy switch
+        {
+            JobBusyPolicy.Skip => "跳过",
+            JobBusyPolicy.Wait => "等待",
+            _ => "忽略(并发执行)"
+        };
+    }
+
+    /// <summary>
     /// 等待直到指定时间(自动分片, 支持任意长间隔)
     /// </summary>
     /// <remarks>
@@ -887,6 +1018,25 @@ public class LunariumScheduler : IAsyncDisposable
 
         sb.AppendLine($"运行状态: {(job.LoopTask != null && !job.LoopTask.IsCompleted ? "已调度" : "未调度")}");
         sb.AppendLine($"是否正在执行: {(job.IsRunning ? "是" : "否")}");
+
+        // 互斥组配置(仅在参与互斥时显示)
+        if (!string.IsNullOrEmpty(job.Group))
+        {
+            sb.AppendLine($"互斥组: {job.Group}");
+            sb.AppendLine($"优先级: {job.Priority}");
+            sb.AppendLine($"占用策略: {DescribeBusyPolicy(job.BusyPolicy)}");
+            if (job.WaitTimeout.HasValue)
+            {
+                sb.AppendLine($"等待超时: {job.WaitTimeout.Value.TotalSeconds:0.##} 秒");
+            }
+        }
+
+        // 跳过统计(仅在发生过跳过时显示)
+        if (job.SkippedCount > 0)
+        {
+            sb.AppendLine($"跳过次数: {job.SkippedCount}");
+            sb.AppendLine($"最近跳过: {job.LastSkippedAt:yyyy-MM-dd HH:mm:ss zzz} ({job.LastSkipReason})");
+        }
 
         // 显示执行历史统计
         var history = job.GetHistory();

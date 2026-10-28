@@ -54,7 +54,42 @@ public class ScheduledJob
     /// 任务是否正在执行中
     /// </summary>
     public bool IsRunning { get; private set; }
-    
+
+    /// <summary>
+    /// 互斥组名, 同一组的任务不会同时执行; null 表示不参与互斥组
+    /// </summary>
+    public string? Group { get; }
+
+    /// <summary>
+    /// 优先级, 数值越大优先级越高
+    /// </summary>
+    public int Priority { get; }
+
+    /// <summary>
+    /// 互斥组被占用时的处理策略
+    /// </summary>
+    public JobBusyPolicy BusyPolicy { get; }
+
+    /// <summary>
+    /// 等待互斥组空闲的最长时间, null 表示一直等待
+    /// </summary>
+    public TimeSpan? WaitTimeout { get; }
+
+    /// <summary>
+    /// 被跳过的调度次数
+    /// </summary>
+    private int _skippedCount;
+
+    /// <summary>
+    /// 最近一次跳过的时间
+    /// </summary>
+    private DateTimeOffset? _lastSkippedAt;
+
+    /// <summary>
+    /// 最近一次跳过的原因
+    /// </summary>
+    private string? _lastSkipReason;
+
     /// <summary>
     /// 用于同步任务执行的锁对象
     /// </summary>
@@ -92,7 +127,13 @@ public class ScheduledJob
     /// <param name="cronExpression">Cron 表达式字符串</param>
     /// <param name="name">任务名称(可选)</param>
     /// <param name="timeZone">任务时区(可选), 默认为 UTC</param>
-    public ScheduledJob(Type jobType, string cronExpression, string? name = null, TimeZoneInfo? timeZone = null)
+    /// <param name="options">任务调度选项(可选), 未提供时不参与互斥组</param>
+    public ScheduledJob(
+        Type jobType,
+        string cronExpression,
+        string? name = null,
+        TimeZoneInfo? timeZone = null,
+        JobOptions? options = null)
     {
         // 验证 jobType 不能为 null
         if (jobType == null)
@@ -132,13 +173,29 @@ public class ScheduledJob
             );
         }
 
+        // 验证等待超时
+        if (options?.WaitTimeout is { } waitTimeout && waitTimeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(JobOptions.WaitTimeout),
+                "等待超时必须是正的时间间隔"
+            );
+        }
+
         // 赋值属性
         JobType = jobType;
         CronExpression = parsedCron;
         IsAsync = isAsyncJob;                       // 如果是 IAsyncJob 则为 true
-        Name = name ?? jobType.Name;                // 如果没提供名称, 用类名
-        TimeZone = timeZone ?? TimeZoneInfo.Utc;    // 如果没提供时区, 默认为 UTC
+        Name = options?.Name ?? name ?? jobType.Name;                   // 如果没提供名称, 用类名
+        TimeZone = options?.TimeZone ?? timeZone ?? TimeZoneInfo.Utc;   // 如果没提供时区, 默认为 UTC
         IsRunning = false;
+
+        // 互斥组与优先级配置(未提供 options 时保持旧行为: 不参与互斥)
+        var group = options?.Group;
+        Group = string.IsNullOrWhiteSpace(group) ? null : group;
+        Priority = options?.Priority ?? 0;
+        BusyPolicy = options?.BusyPolicy ?? JobBusyPolicy.Ignore;
+        WaitTimeout = options?.WaitTimeout;
     }
     
     /// <summary>
@@ -265,6 +322,62 @@ public class ScheduledJob
         lock (_history)
         {
             return _history.Count(h => !h.Success);
+        }
+    }
+
+    /// <summary>
+    /// 获取被跳过的调度次数(互斥组被占用、上一次执行未结束等)
+    /// </summary>
+    public int SkippedCount
+    {
+        get
+        {
+            lock (_executionLock)
+            {
+                return _skippedCount;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 获取最近一次跳过的时间
+    /// </summary>
+    public DateTimeOffset? LastSkippedAt
+    {
+        get
+        {
+            lock (_executionLock)
+            {
+                return _lastSkippedAt;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 获取最近一次跳过的原因
+    /// </summary>
+    public string? LastSkipReason
+    {
+        get
+        {
+            lock (_executionLock)
+            {
+                return _lastSkipReason;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 记录一次跳过。跳过不计入执行历史, 避免真实执行记录被挤出有限的历史队列
+    /// </summary>
+    /// <param name="reason">跳过原因</param>
+    internal void RecordSkip(string reason)
+    {
+        lock (_executionLock)
+        {
+            _skippedCount++;
+            _lastSkippedAt = DateTimeOffset.UtcNow;
+            _lastSkipReason = reason;
         }
     }
 }

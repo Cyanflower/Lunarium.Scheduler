@@ -72,6 +72,7 @@ public class MyModuleService : IHostedService
 - **⚡ 异步/同步双模式**：同时支持同步 (`IJob`) 和异步 (`IAsyncJob`) 任务
 - **🌍 时区感知**：支持为每个任务指定独立的时区
 - **🔒 并发保护**：内置任务执行状态管理，防止重复执行
+- **🧱 组内互斥与优先级**：同名 `Group` 的任务不会同时执行，冲突时可按优先级选择跳过 / 等待 / 忽略
 - **📊 任务监控**：提供详细的任务信息查询接口（含执行历史统计）
 - **🛡️ 异常隔离**：单个任务失败不影响其他任务的调度
 - **📝 完整日志**：集成 Microsoft.Extensions.Logging，记录任务执行详情
@@ -373,6 +374,49 @@ scheduler.ScheduleIntervalAsync<LongRunningJob>(intervalMinutes: 5);
 [警告] 任务 LongRunningJob 仍在执行中, 跳过本次调度
 ```
 
+### 优先级与互斥组
+
+默认情况下所有任务完全并发执行，彼此不影响。给任务设置相同的 `Group` 后，**同组任务不会同时执行**；
+`Priority` 决定冲突时谁说了算，`BusyPolicy` 决定被挡住时怎么办。
+
+| 策略 | 组被同/更高优先级占用时 | 典型场景 |
+|---|---|---|
+| `JobBusyPolicy.Ignore`（默认） | 不占门，直接并发执行 | 与旧版本行为一致 |
+| `JobBusyPolicy.Skip` | 跳过本次调度 | 报表、对账，错过一次无所谓 |
+| `JobBusyPolicy.Wait` | 排队等待，空闲后执行 | 必须执行，可以延后 |
+
+```csharp
+scheduler.Schedule<FullSyncJob>("0 * * * *", new JobOptions
+{
+    Name = "全量同步",
+    Group = "sync",                          // 同一组的任务互斥
+    Priority = 100,                          // 数值越大优先级越高
+    BusyPolicy = JobBusyPolicy.Ignore
+});
+
+scheduler.ScheduleAsync<IncrementalSyncJob>("*/5 * * * *", new JobOptions
+{
+    Name = "增量同步",
+    Group = "sync",
+    Priority = 0,
+    BusyPolicy = JobBusyPolicy.Skip,         // 全量同步在跑时直接跳过
+    WaitTimeout = TimeSpan.FromMinutes(1)    // 仅 Wait 策略使用
+});
+```
+
+规则：
+
+- 组空闲 → 直接执行并占用互斥门
+- 组被占用，但自己的优先级**严格高于**组内所有正在执行的任务 → 依然执行（高优先级不被低优先级挡住）
+- 否则按 `BusyPolicy` 处理：`Skip` 跳过、`Wait` 排队、`Ignore` 直接并发执行
+- `Wait` 按优先级从高到低排队，同优先级先到先得；`WaitTimeout` 为 `null` 时一直等待
+- 跳过次数与原因可通过 `ScheduledJob.SkippedCount` / `LastSkippedAt` / `LastSkipReason` 查看，也会出现在 `GetJobInfo` 的输出中
+
+> ⚠️ 优先级只影响“能否进入互斥组”，**不会中断**正在执行的任务——.NET 无法强制终止运行中的 `Task`，
+> `IAsyncJob` 目前也不接收 `CancellationToken`。
+
+> 💡 便捷扩展方法（`ScheduleDaily` / `ScheduleIntervalAsync` 等）暂不支持 `JobOptions`，需要互斥时请使用 `Schedule` / `ScheduleAsync`。
+
 ### 动态任务注册
 
 调度器启动后，仍可以动态添加新任务：
@@ -548,6 +592,14 @@ public class ModuleService : IHostedService
 8. **避免在主机和私有容器中重复注册**：如果使用私有容器模式，不要将调度器注册到主机容器，这会导致两个独立的调度器实例。
 
 9. **不允许重复注册**：同一任务类型重复注册会抛出 `ArgumentException`（fail-fast）；不同类型的任务使用了相同名称时，后注册的会被忽略并记录警告日志。
+
+10. **互斥组需要显式设置**：只有 `Group` 相同的任务才会互斥；未设置组时 `Priority` 与 `BusyPolicy` 都不会生效（注册时会输出警告日志）。
+
+11. **`Wait` 策略建议设置超时**：`WaitTimeout` 默认为 `null`（一直等待），仅靠调度器停止或任务移除时的取消来解除。组内任务可能长时间时，应显式设置超时。
+
+12. **优先级不会抢占**：高优先级任务只能与低优先级任务并发执行，不能中断它；`Stop()` 也不会取消正在执行的任务。
+
+13. **升级提示**：新增 `Schedule(cron, JobOptions)` / `ScheduleAsync(cron, JobOptions)` 重载后，`Schedule<TJob>(cron, null)` 这种把 `null` 当第二个参数的写法会产生重载歧义，需改为具名参数或省略该参数（如 `Schedule<TJob>(cron)` 或 `Schedule<TJob>(cron, timeZone: tz)`）。
 
 ## 🔗 依赖项
 
