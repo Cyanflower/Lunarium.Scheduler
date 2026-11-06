@@ -24,6 +24,11 @@ public class ScheduledJob
     /// Cron 表达式
     /// </summary>
     public CronExpression CronExpression { get; }
+
+    /// <summary>
+    /// 注册时使用的 Cron 表达式原始字符串(未经规范化)
+    /// </summary>
+    public string Cron { get; }
     
     /// <summary>
     /// 是否为异步任务
@@ -185,6 +190,7 @@ public class ScheduledJob
         // 赋值属性
         JobType = jobType;
         CronExpression = parsedCron;
+        Cron = cronExpression;
         IsAsync = isAsyncJob;                       // 如果是 IAsyncJob 则为 true
         Name = options?.Name ?? name ?? jobType.Name;                   // 如果没提供名称, 用类名
         TimeZone = options?.TimeZone ?? timeZone ?? TimeZoneInfo.Utc;   // 如果没提供时区, 默认为 UTC

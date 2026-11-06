@@ -14,7 +14,7 @@
 
   <!-- ===== NuGet Info ===== -->
   <PropertyGroup>
-    <Version>1.2.0</Version>
+    <Version>1.3.0</Version>
     <Authors>Cyanflower</Authors>
     <Description>A lightweight, high-performance cron-based task scheduler for .NET with native DI integration. Zero configuration, supports nested/private DI containers, sync and async jobs, timezone awareness, job execution history, and priority-based mutual exclusion groups.</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>

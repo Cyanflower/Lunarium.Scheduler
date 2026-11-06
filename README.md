@@ -73,7 +73,8 @@ public class MyModuleService : IHostedService
 - **🌍 时区感知**：支持为每个任务指定独立的时区
 - **🔒 并发保护**：内置任务执行状态管理，防止重复执行
 - **🧱 组内互斥与优先级**：同名 `Group` 的任务不会同时执行，冲突时可按优先级选择跳过 / 等待 / 忽略
-- **📊 任务监控**：提供详细的任务信息查询接口（含执行历史统计）
+- **📊 任务监控**：提供不可变强类型快照（`GetJob` / `GetJobs`，返回 `JobInfo`）与格式化文本输出（含执行历史统计）
+- **🧭 执行上下文**：任务在执行期间可通过 `JobExecutionContext.Current` 读取自身信息与下次执行时间，无需改接口签名
 - **🛡️ 异常隔离**：单个任务失败不影响其他任务的调度
 - **📝 完整日志**：集成 Microsoft.Extensions.Logging，记录任务执行详情
 - **🕐 异步释放**：`DisposeAsync` 等待所有任务完成后释放资源
@@ -328,6 +329,54 @@ Cron 表达式: 0 * * * *
 ====================================================
 ```
 
+### 强类型任务信息（JobInfo）
+
+需要做健康检查、指标上报或管理后台时，不必解析上面的文本，直接用强类型快照：
+
+| 成员 | 返回类型 | 说明 |
+| --- | --- | --- |
+| `scheduler.IsRunning` | `bool` | 调度器是否已启动 |
+| `scheduler.GetJobs()` | `IReadOnlyList<JobInfo>` | 所有任务快照，按注册顺序；为空时返回空集合 |
+| `scheduler.GetJob<TJob>()` | `JobInfo?` | 按类型查询，**同步/异步任务均可** |
+| `scheduler.GetJob(string name)` | `JobInfo?` | 按名称查询 |
+
+> `GetJobInfo<TJob>()` 受 `where TJob : IJob` 限制，只能查同步任务；需要查异步任务时请用 `GetJob<TJob>()`。
+
+`JobInfo` 是**不可变快照**，与调度器内部状态完全隔离（执行历史是深拷贝，修改副本不会影响调度器）：
+
+```csharp
+var job = scheduler.GetJob("每日报告");
+if (job is null)
+{
+    return;
+}
+
+Console.WriteLine($"类型: {job.JobType.Name}, 模式: {job.ExecutionMode}, Cron: {job.Cron}");
+Console.WriteLine($"下次执行: {job.NextRun:O}, 上次执行: {job.LastRun:O}");
+Console.WriteLine($"已调度: {job.IsScheduled}, 正在执行: {job.IsExecuting}");
+Console.WriteLine($"跳过 {job.SkippedCount} 次, 最近原因: {job.LastSkipReason ?? "-"}");
+Console.WriteLine($"成功 {job.SuccessCount} / 失败 {job.FailureCount}（保留窗口内）");
+
+// 互斥组配置（未参与互斥组时为 null）
+if (job.Group is { } group)
+{
+    Console.WriteLine($"组 {group.Name}, 优先级 {group.Priority}, 策略 {group.BusyPolicy}");
+}
+
+foreach (var record in job.History)
+{
+    Console.WriteLine($"{record.ExecutedAt:O} {(record.Success ? "成功" : record.ErrorMessage)} {record.Duration.TotalMilliseconds:0.00}ms");
+}
+```
+
+字段语义：
+
+- `NextRun` / `LastRun` / `LastSkippedAt` 都是 **UTC 瞬时**；需要本地时间用 `TimeZoneInfo.ConvertTime(x, job.TimeZone)` 转换
+- `SuccessCount` / `FailureCount` / `History` 只覆盖**保留窗口**（最多 10 次），不是自注册以来的累计值
+- `Cron` 保留注册时的原始字符串（Cronos 的 `CronExpression.ToString()` 会返回规范化后的内部表示，两者可能不同）
+- 快照在调度器锁内一次性采集，`GetJobs()` 返回的各个任务处于同一时刻的一致状态
+- `JobInfo.ToString()` 的输出与 `GetJobInfo(...)` 完全一致，旧代码无需改动
+
 ### 执行历史
 
 调度器保留每个任务最近 10 次执行记录：
@@ -348,6 +397,43 @@ Console.WriteLine(info);
 ```
 
 ## 🔧 高级特性
+
+### 任务执行上下文
+
+任务在执行期间（包括构造函数内）可以通过 `JobExecutionContext.Current` 读到本次执行的信息，
+`IJob` / `IAsyncJob` 的签名保持不变：
+
+```csharp
+public class ReportJob : IAsyncJob
+{
+    public async Task ExecuteAsync()
+    {
+        var ctx = JobExecutionContext.Current;
+        if (ctx is null)
+        {
+            return; // 不是由调度器调用（例如单元测试里直接 new）
+        }
+
+        Console.WriteLine($"任务: {ctx.Name}");
+        Console.WriteLine($"本次计划时间: {ctx.ScheduledFor:O}");
+        Console.WriteLine($"调度延迟: {(DateTimeOffset.UtcNow - ctx.ScheduledFor).TotalMilliseconds:0}ms");
+        Console.WriteLine($"下次执行: {ctx.Job.NextRun:O}");
+
+        await Task.Delay(1000);
+
+        // 上下文随 await 流动，这里依然可读
+        Console.WriteLine($"仍在执行的任务: {JobExecutionContext.Current?.Name}");
+    }
+}
+```
+
+语义：
+
+- `ctx.Job` 是执行开始时采集的 `JobInfo` 快照，`IsExecuting` 为 `true`，`NextRun` 已推进到**本次之后**的下一次执行时间
+- `ctx.ScheduledFor` 是 Cron 命中的计划时刻（UTC），和 `JobInfo.LastRun` 不同 —— 后者是实际完成时间
+- 上下文基于 `AsyncLocal`，会随 `await`、`Task.Run` 流向派生任务；**本次执行结束后失效**，不会泄漏给下一次执行或其它任务。
+  需要跨执行保留请自行保存字段
+- 未经过调度器执行（例如测试中直接 `new` 任务并调用 `Execute()`）时 `Current` 为 `null`
 
 ### 并发控制
 
@@ -410,7 +496,7 @@ scheduler.ScheduleAsync<IncrementalSyncJob>("*/5 * * * *", new JobOptions
 - 组被占用，但自己的优先级**严格高于**组内所有正在执行的任务 → 依然执行（高优先级不被低优先级挡住）
 - 否则按 `BusyPolicy` 处理：`Skip` 跳过、`Wait` 排队、`Ignore` 直接并发执行
 - `Wait` 按优先级从高到低排队，同优先级先到先得；`WaitTimeout` 为 `null` 时一直等待
-- 跳过次数与原因可通过 `ScheduledJob.SkippedCount` / `LastSkippedAt` / `LastSkipReason` 查看，也会出现在 `GetJobInfo` 的输出中
+- 跳过次数与原因可通过 `scheduler.GetJob(name)?.SkippedCount` / `LastSkippedAt` / `LastSkipReason` 查看，也会出现在 `GetJobInfo` 的输出中
 
 > ⚠️ 优先级只影响“能否进入互斥组”，**不会中断**正在执行的任务——.NET 无法强制终止运行中的 `Task`，
 > `IAsyncJob` 目前也不接收 `CancellationToken`。

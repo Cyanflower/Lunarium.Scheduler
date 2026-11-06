@@ -288,31 +288,55 @@ public class LunariumScheduler : IAsyncDisposable
     #region 公共 API - 任务信息查询
 
     /// <summary>
-    /// 获取指定任务的信息
+    /// 调度器是否已启动
     /// </summary>
-    /// <typeparam name="TJob">任务类型</typeparam>
-    /// <returns>任务信息字符串, 如果任务不存在返回 null</returns>
-    public string? GetJobInfo<TJob>() where TJob : IJob
+    public bool IsRunning
     {
-        lock (_lock)
+        get
         {
-            var job = _jobs.FirstOrDefault(j => j.JobType == typeof(TJob));
-
-            if (job == null)
+            lock (_lock)
             {
-                return null;
+                return _isRunning;
             }
-
-            return FormatJobInfo(job);
         }
     }
 
     /// <summary>
-    /// 获取指定名称任务的信息
+    /// 获取所有任务的强类型快照
+    /// </summary>
+    /// <returns>按注册顺序排列的任务快照; 没有注册任务时返回空集合</returns>
+    /// <remarks>
+    /// 返回的是快照副本, 之后调度器的状态变化不会反映到已返回的对象上。
+    /// 所有任务在同一把锁内采集, 因此同一次调用中各个任务的 NextRun/LastRun 处于同一时刻。
+    /// </remarks>
+    public IReadOnlyList<JobInfo> GetJobs()
+    {
+        lock (_lock)
+        {
+            return SnapshotJobs();
+        }
+    }
+
+    /// <summary>
+    /// 按任务类型获取强类型快照(同步与异步任务均可)
+    /// </summary>
+    /// <typeparam name="TJob">任务类型</typeparam>
+    /// <returns>任务快照, 如果任务未注册返回 null</returns>
+    public JobInfo? GetJob<TJob>()
+    {
+        lock (_lock)
+        {
+            var job = _jobs.FirstOrDefault(j => j.JobType == typeof(TJob));
+            return job == null ? null : new JobInfo(job);
+        }
+    }
+
+    /// <summary>
+    /// 按名称获取强类型快照
     /// </summary>
     /// <param name="name">任务名称</param>
-    /// <returns>任务信息字符串, 如果任务不存在返回 null</returns>
-    public string? GetJobInfo(string name)
+    /// <returns>任务快照, 如果任务不存在返回 null</returns>
+    public JobInfo? GetJob(string name)
     {
         if (string.IsNullOrWhiteSpace(name))
         {
@@ -322,14 +346,28 @@ public class LunariumScheduler : IAsyncDisposable
         lock (_lock)
         {
             var job = _jobs.FirstOrDefault(j => j.Name == name);
-
-            if (job == null)
-            {
-                return null;
-            }
-
-            return FormatJobInfo(job);
+            return job == null ? null : new JobInfo(job);
         }
+    }
+
+    /// <summary>
+    /// 获取指定任务的信息(格式化文本)
+    /// </summary>
+    /// <typeparam name="TJob">任务类型</typeparam>
+    /// <returns>任务信息字符串, 如果任务不存在返回 null</returns>
+    public string? GetJobInfo<TJob>() where TJob : IJob
+    {
+        return GetJob<TJob>()?.ToString();
+    }
+
+    /// <summary>
+    /// 获取指定名称任务的信息
+    /// </summary>
+    /// <param name="name">任务名称</param>
+    /// <returns>任务信息字符串, 如果任务不存在返回 null</returns>
+    public string? GetJobInfo(string name)
+    {
+        return GetJob(name)?.ToString();
     }
 
     /// <summary>
@@ -338,38 +376,42 @@ public class LunariumScheduler : IAsyncDisposable
     /// <returns>所有任务的信息字符串</returns>
     public string GetAllJobsInfo()
     {
+        JobInfo[] jobs;
+        bool isRunning;
+
         lock (_lock)
         {
-            var sb = new System.Text.StringBuilder();
+            isRunning = _isRunning;
+            jobs = SnapshotJobs();
+        }
 
-            // 调度器状态
-            sb.AppendLine("==================== 调度器信息 ====================");
-            sb.AppendLine($"调度器状态: {(_isRunning ? "运行中" : "已停止")}");
-            sb.AppendLine($"已注册任务数: {_jobs.Count}");
-            sb.AppendLine();
+        var sb = new System.Text.StringBuilder();
 
-            // 如果没有任务
-            if (_jobs.Count == 0)
-            {
-                sb.AppendLine("尚未注册任何任务");
-                sb.AppendLine("====================================================");
-                return sb.ToString();
-            }
+        // 调度器状态
+        sb.AppendLine("==================== 调度器信息 ====================");
+        sb.AppendLine($"调度器状态: {(isRunning ? "运行中" : "已停止")}");
+        sb.AppendLine($"已注册任务数: {jobs.Length}");
+        sb.AppendLine();
 
-            // 遍历所有任务
-            for (int i = 0; i < _jobs.Count; i++)
-            {
-                var job = _jobs[i];
-
-                sb.AppendLine($"-------------------- 任务 [{i + 1}] --------------------");
-                sb.Append(FormatJobInfo(job));
-                sb.AppendLine();
-            }
-
+        // 如果没有任务
+        if (jobs.Length == 0)
+        {
+            sb.AppendLine("尚未注册任何任务");
             sb.AppendLine("====================================================");
-
             return sb.ToString();
         }
+
+        // 遍历所有任务
+        for (int i = 0; i < jobs.Length; i++)
+        {
+            sb.AppendLine($"-------------------- 任务 [{i + 1}] --------------------");
+            sb.Append(jobs[i].ToString());
+            sb.AppendLine();
+        }
+
+        sb.AppendLine("====================================================");
+
+        return sb.ToString();
     }
 
     #endregion
@@ -652,7 +694,7 @@ public class LunariumScheduler : IAsyncDisposable
                 }
 
                 // 执行任务
-                await ExecuteJobWithTrackingAsync(scheduledJob, cancellationToken);
+                await ExecuteJobWithTrackingAsync(scheduledJob, nextOccurrence.Value, cancellationToken);
             }
         }
         catch (Exception ex)
@@ -668,7 +710,13 @@ public class LunariumScheduler : IAsyncDisposable
     /// <summary>
     /// 执行任务并追踪(统一入口)
     /// </summary>
-    private async Task ExecuteJobWithTrackingAsync(ScheduledJob scheduledJob, CancellationToken cancellationToken)
+    /// <param name="scheduledJob">要执行的任务</param>
+    /// <param name="scheduledFor">本次执行的计划时间(UTC 瞬时)</param>
+    /// <param name="cancellationToken">取消令牌</param>
+    private async Task ExecuteJobWithTrackingAsync(
+        ScheduledJob scheduledJob,
+        DateTimeOffset scheduledFor,
+        CancellationToken cancellationToken)
     {
         // 检查任务是否正在运行
         if (!scheduledJob.TryBeginExecution())
@@ -728,20 +776,23 @@ public class LunariumScheduler : IAsyncDisposable
                 }
             }
 
+            // 采集本次执行的上下文, 并把 NextRun 推进到本次之后的下一次执行时间
+            var executionContext = CreateExecutionContext(scheduledJob, scheduledFor);
+
             Task executionTask;
 
             // 根据任务类型创建执行任务
             if (scheduledJob.IsAsync)
             {
                 executionTask = Task.Run(
-                    () => ExecuteJobAsync(scheduledJob),
+                    () => ExecuteJobAsync(scheduledJob, executionContext),
                     cancellationToken
                 );
             }
             else
             {
                 executionTask = Task.Run(
-                    () => ExecuteJob(scheduledJob),
+                    () => ExecuteJob(scheduledJob, executionContext),
                     cancellationToken
                 );
             }
@@ -786,10 +837,36 @@ public class LunariumScheduler : IAsyncDisposable
     }
 
     /// <summary>
+    /// 采集单次执行的上下文
+    /// </summary>
+    /// <remarks>
+    /// 同时把任务的 NextRun 从本次计划时间推进到下一次命中: 执行期间通过 GetJob/GetJobs 查询到的不再是已经过去的时刻。
+    /// 执行结束后调度循环会以当前时间为基准重新计算, 因此这里只是提前给出一个估算值。
+    /// </remarks>
+    /// <param name="scheduledJob">任务</param>
+    /// <param name="scheduledFor">本次执行的计划时间(UTC 瞬时)</param>
+    /// <returns>执行上下文</returns>
+    private JobExecutionContext CreateExecutionContext(ScheduledJob scheduledJob, DateTimeOffset scheduledFor)
+    {
+        // 以本次计划时间为基准取下一跳, 保证「下次执行」相对本次执行
+        var nextRun = scheduledJob.CronExpression.GetNextOccurrence(scheduledFor, scheduledJob.TimeZone);
+
+        JobInfo snapshot;
+        lock (_lock)
+        {
+            scheduledJob.NextRun = nextRun;
+            snapshot = new JobInfo(scheduledJob);
+        }
+
+        return new JobExecutionContext(snapshot, scheduledFor);
+    }
+
+    /// <summary>
     /// 执行同步任务
     /// </summary>
     /// <param name="scheduledJob">要执行的任务</param>
-    private void ExecuteJob(ScheduledJob scheduledJob)
+    /// <param name="executionContext">本次执行的上下文</param>
+    private void ExecuteJob(ScheduledJob scheduledJob, JobExecutionContext executionContext)
     {
         _logger.LogDebug(
             "开始执行任务: {JobName} (类型: {JobType})",
@@ -805,6 +882,9 @@ public class LunariumScheduler : IAsyncDisposable
 
         try
         {
+            // 让任务(含其构造函数)能通过 JobExecutionContext.Current 读到本次执行的信息
+            using var contextScope = JobExecutionContext.Enter(executionContext);
+
             // 创建作用域(临时的服务容器)
             using var scope = _serviceProvider.CreateScope();
 
@@ -864,7 +944,8 @@ public class LunariumScheduler : IAsyncDisposable
     /// 执行异步任务
     /// </summary>
     /// <param name="scheduledJob">要执行的任务</param>
-    private async Task ExecuteJobAsync(ScheduledJob scheduledJob)
+    /// <param name="executionContext">本次执行的上下文</param>
+    private async Task ExecuteJobAsync(ScheduledJob scheduledJob, JobExecutionContext executionContext)
     {
         _logger.LogDebug(
             "开始执行异步任务: {JobName} (类型: {JobType})",
@@ -880,6 +961,9 @@ public class LunariumScheduler : IAsyncDisposable
 
         try
         {
+            // 让任务(含其构造函数)能通过 JobExecutionContext.Current 读到本次执行的信息
+            using var contextScope = JobExecutionContext.Enter(executionContext);
+
             // 创建作用域
             using var scope = _serviceProvider.CreateScope();
 
@@ -940,21 +1024,6 @@ public class LunariumScheduler : IAsyncDisposable
     #region 私有方法 - 辅助工具
 
     /// <summary>
-    /// 获取占用策略的中文描述
-    /// </summary>
-    /// <param name="policy">占用策略</param>
-    /// <returns>中文描述</returns>
-    private static string DescribeBusyPolicy(JobBusyPolicy policy)
-    {
-        return policy switch
-        {
-            JobBusyPolicy.Skip => "跳过",
-            JobBusyPolicy.Wait => "等待",
-            _ => "忽略(并发执行)"
-        };
-    }
-
-    /// <summary>
     /// 等待直到指定时间(自动分片, 支持任意长间隔)
     /// </summary>
     /// <remarks>
@@ -980,91 +1049,22 @@ public class LunariumScheduler : IAsyncDisposable
     }
 
     /// <summary>
-    /// 格式化单个任务的信息
+    /// 创建所有任务的快照
     /// </summary>
-    /// <param name="job">任务对象</param>
-    /// <returns>格式化的信息字符串</returns>
-    private string FormatJobInfo(ScheduledJob job)
+    /// <remarks>
+    /// 调用方必须持有调度器的内部锁, 以保证快照是同一时刻的一致视图。
+    /// </remarks>
+    /// <returns>按注册顺序排列的任务快照</returns>
+    private JobInfo[] SnapshotJobs()
     {
-        var sb = new System.Text.StringBuilder();
+        var snapshot = new JobInfo[_jobs.Count];
 
-        sb.AppendLine($"任务名称: {job.Name}");
-        sb.AppendLine($"任务类型: {job.JobType.Name}");
-        sb.AppendLine($"Cron 表达式: {job.CronExpression}");
-        sb.AppendLine($"任务模式: {(job.IsAsync ? "异步" : "同步")}");
-        sb.AppendLine($"时区: {job.TimeZone.Id} ({job.TimeZone.StandardName})");
-
-        if (job.NextRun.HasValue)
+        for (int i = 0; i < _jobs.Count; i++)
         {
-            var localNextRun = TimeZoneInfo.ConvertTime(job.NextRun.Value, job.TimeZone);
-            sb.AppendLine($"下次执行 (UTC): {job.NextRun.Value:yyyy-MM-dd HH:mm:ss zzz}");
-            sb.AppendLine($"下次执行 (本地): {localNextRun:yyyy-MM-dd HH:mm:ss zzz}");
-        }
-        else
-        {
-            sb.AppendLine("下次执行: 未调度");
+            snapshot[i] = new JobInfo(_jobs[i]);
         }
 
-        if (job.LastRun.HasValue)
-        {
-            var localLastRun = TimeZoneInfo.ConvertTime(job.LastRun.Value, job.TimeZone);
-            sb.AppendLine($"上次执行 (UTC): {job.LastRun.Value:yyyy-MM-dd HH:mm:ss zzz}");
-            sb.AppendLine($"上次执行 (本地): {localLastRun:yyyy-MM-dd HH:mm:ss zzz}");
-        }
-        else
-        {
-            sb.AppendLine("上次执行: 从未执行");
-        }
-
-        sb.AppendLine($"运行状态: {(job.LoopTask != null && !job.LoopTask.IsCompleted ? "已调度" : "未调度")}");
-        sb.AppendLine($"是否正在执行: {(job.IsRunning ? "是" : "否")}");
-
-        // 互斥组配置(仅在参与互斥时显示)
-        if (!string.IsNullOrEmpty(job.Group))
-        {
-            sb.AppendLine($"互斥组: {job.Group}");
-            sb.AppendLine($"优先级: {job.Priority}");
-            sb.AppendLine($"占用策略: {DescribeBusyPolicy(job.BusyPolicy)}");
-            if (job.WaitTimeout.HasValue)
-            {
-                sb.AppendLine($"等待超时: {job.WaitTimeout.Value.TotalSeconds:0.##} 秒");
-            }
-        }
-
-        // 跳过统计(仅在发生过跳过时显示)
-        if (job.SkippedCount > 0)
-        {
-            sb.AppendLine($"跳过次数: {job.SkippedCount}");
-            sb.AppendLine($"最近跳过: {job.LastSkippedAt:yyyy-MM-dd HH:mm:ss zzz} ({job.LastSkipReason})");
-        }
-
-        // 显示执行历史统计
-        var history = job.GetHistory();
-        if (history.Count > 0)
-        {
-            sb.AppendLine($"执行历史记录数: {history.Count}");
-            sb.AppendLine($"成功次数: {job.GetSuccessCount()}");
-            sb.AppendLine($"失败次数: {job.GetFailureCount()}");
-
-            var lastHistory = job.GetLastHistory();
-            if (lastHistory != null)
-            {
-                sb.AppendLine($"最近一次执行:");
-                sb.AppendLine($"  时间: {lastHistory.ExecutedAt:yyyy-MM-dd HH:mm:ss zzz}");
-                sb.AppendLine($"  结果: {(lastHistory.Success ? "成功" : "失败")}");
-                sb.AppendLine($"  耗时: {lastHistory.Duration.TotalMilliseconds:0.00}ms");
-                if (!lastHistory.Success && !string.IsNullOrEmpty(lastHistory.ErrorMessage))
-                {
-                    sb.AppendLine($"  错误: {lastHistory.ErrorMessage}");
-                }
-            }
-        }
-        else
-        {
-            sb.AppendLine("执行历史: 无");
-        }
-
-        return sb.ToString();
+        return snapshot;
     }
 
     #endregion
