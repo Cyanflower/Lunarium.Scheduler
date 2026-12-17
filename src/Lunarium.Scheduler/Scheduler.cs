@@ -21,6 +21,7 @@ public class LunariumScheduler : IAsyncDisposable
     private readonly List<ScheduledJob> _jobs = new();
     private readonly ILogger _logger;
     private readonly IServiceProvider _serviceProvider;
+    private readonly TimeProvider _timeProvider;
     private bool _isRunning = false;
     private readonly object _lock = new();
     private CancellationTokenSource? _globalCancellationTokenSource;
@@ -38,6 +39,17 @@ public class LunariumScheduler : IAsyncDisposable
     /// <param name="serviceProvider">服务提供者(DI容器)</param>
     /// <param name="logger">日志记录器(可选)。如果为 null, 将使用空日志记录器。</param>
     public LunariumScheduler(IServiceProvider serviceProvider, ILogger? logger = null)
+        : this(serviceProvider, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// 创建调度器实例(内部构造, 支持注入时间提供器)
+    /// </summary>
+    internal LunariumScheduler(
+        IServiceProvider serviceProvider,
+        ILogger? logger,
+        TimeProvider? timeProvider)
     {
         // 验证参数
         if (serviceProvider == null)
@@ -50,9 +62,7 @@ public class LunariumScheduler : IAsyncDisposable
 
         // 初始化字段
         _serviceProvider = serviceProvider;
-        _jobs = new List<ScheduledJob>();
-        _lock = new object();
-        _isRunning = false;
+        _timeProvider = timeProvider ?? TimeProvider.System;
 
         // 如果没有提供日志记录器, 使用 NullLogger
         _logger = logger ?? NullLogger.Instance;
@@ -129,10 +139,13 @@ public class LunariumScheduler : IAsyncDisposable
     /// <returns>如果找到并移除返回 true, 否则返回 false</returns>
     public bool Remove<TJob>() where TJob : IJob
     {
+        ScheduledJob? jobToRemove;
+        CancellationTokenSource? ctsToCancel;
+
         lock (_lock)
         {
             // 查找任务
-            var jobToRemove = _jobs.FirstOrDefault(j => j.JobType == typeof(TJob));
+            jobToRemove = _jobs.FirstOrDefault(j => j.JobType == typeof(TJob));
 
             if (jobToRemove == null)
             {
@@ -143,22 +156,23 @@ public class LunariumScheduler : IAsyncDisposable
                 return false;
             }
 
-            // 取消任务调度循环
-            jobToRemove.LoopCancellationTokenSource?.Cancel();
-            jobToRemove.LoopCancellationTokenSource?.Dispose();
+            // 解绑取消令牌源(由调度循环退出时自行释放, 避免并发 Dispose)
+            ctsToCancel = jobToRemove.LoopCancellationTokenSource;
             jobToRemove.LoopCancellationTokenSource = null;
 
             // 从列表移除
             _jobs.Remove(jobToRemove);
-
-            _logger.LogInformation(
-                "已移除任务: {JobName} (类型: {JobType})",
-                jobToRemove.Name,
-                typeof(TJob).Name
-            );
-
-            return true;
         }
+
+        CancelSafely(ctsToCancel);
+
+        _logger.LogInformation(
+            "已移除任务: {JobName} (类型: {JobType})",
+            jobToRemove.Name,
+            typeof(TJob).Name
+        );
+
+        return true;
     }
 
     /// <summary>
@@ -173,9 +187,12 @@ public class LunariumScheduler : IAsyncDisposable
             return false;
         }
 
+        ScheduledJob? jobToRemove;
+        CancellationTokenSource? ctsToCancel;
+
         lock (_lock)
         {
-            var jobToRemove = _jobs.FirstOrDefault(j => j.Name == name);
+            jobToRemove = _jobs.FirstOrDefault(j => j.Name == name);
 
             if (jobToRemove == null)
             {
@@ -186,21 +203,22 @@ public class LunariumScheduler : IAsyncDisposable
                 return false;
             }
 
-            // 取消任务调度循环
-            jobToRemove.LoopCancellationTokenSource?.Cancel();
-            jobToRemove.LoopCancellationTokenSource?.Dispose();
+            // 解绑取消令牌源(由调度循环退出时自行释放, 避免并发 Dispose)
+            ctsToCancel = jobToRemove.LoopCancellationTokenSource;
             jobToRemove.LoopCancellationTokenSource = null;
 
             _jobs.Remove(jobToRemove);
-
-            _logger.LogInformation(
-                "已移除任务: {JobName} (类型: {JobType})",
-                jobToRemove.Name,
-                jobToRemove.JobType.Name
-            );
-
-            return true;
         }
+
+        CancelSafely(ctsToCancel);
+
+        _logger.LogInformation(
+            "已移除任务: {JobName} (类型: {JobType})",
+            jobToRemove.Name,
+            jobToRemove.JobType.Name
+        );
+
+        return true;
     }
 
     #endregion
@@ -212,7 +230,9 @@ public class LunariumScheduler : IAsyncDisposable
     /// </summary>
     public void Start()
     {
-        // 线程安全地检查和设置状态
+        List<(string Name, DateTimeOffset? NextRun)> startedJobs;
+
+        // 在同一把锁内完成状态切换与循环启动, 避免并发 Stop/DisposeAsync 竞态
         lock (_lock)
         {
             // 如果已经在运行, 直接返回
@@ -227,21 +247,23 @@ public class LunariumScheduler : IAsyncDisposable
 
             // 标记为运行状态
             _isRunning = true;
-            _logger.LogInformation("调度器启动, 共有 {JobCount} 个任务", _jobs.Count);
-        }
 
-        // 为所有已注册的任务创建调度循环
-        lock (_lock)
-        {
+            startedJobs = new List<(string, DateTimeOffset?)>(_jobs.Count);
             foreach (var job in _jobs)
             {
-                StartJobLoop(job, _globalCancellationTokenSource!.Token);
-                _logger.LogInformation(
-                    "为任务 {JobName} 创建调度, 下次执行: {NextRun}",
-                    job.Name,
-                    job.NextRun?.ToString("yyyy-MM-dd HH:mm:ss zzz") ?? "未计算"
-                );
+                StartJobLoopLocked(job, _globalCancellationTokenSource.Token);
+                startedJobs.Add((job.Name ?? string.Empty, job.NextRun));
             }
+        }
+
+        _logger.LogInformation("调度器启动, 共有 {JobCount} 个任务", startedJobs.Count);
+        foreach (var (name, nextRun) in startedJobs)
+        {
+            _logger.LogInformation(
+                "为任务 {JobName} 创建调度, 下次执行: {NextRun}",
+                name,
+                nextRun?.ToString("yyyy-MM-dd HH:mm:ss zzz") ?? "未计算"
+            );
         }
 
         _logger.LogInformation("调度器启动完成");
@@ -252,7 +274,12 @@ public class LunariumScheduler : IAsyncDisposable
     /// </summary>
     public void Stop()
     {
-        // 线程安全地检查和设置状态
+        CancellationTokenSource? globalCtsToCancel;
+        List<CancellationTokenSource> jobCtsList;
+        List<Task> loopTasks;
+        int jobCount;
+
+        // 线程安全地检查、切换状态并收集待取消的令牌源
         lock (_lock)
         {
             // 如果没有运行, 直接返回
@@ -264,23 +291,58 @@ public class LunariumScheduler : IAsyncDisposable
 
             // 标记为停止状态
             _isRunning = false;
-            _logger.LogInformation("正在停止调度器...");
-        }
 
-        // 取消所有任务的调度循环
-        _globalCancellationTokenSource?.Cancel();
+            globalCtsToCancel = _globalCancellationTokenSource;
+            _globalCancellationTokenSource = null;
 
-        int stoppedCount = 0;
-        lock (_lock)
-        {
+            jobCount = _jobs.Count;
+            jobCtsList = new List<CancellationTokenSource>(jobCount);
+            loopTasks = new List<Task>(jobCount);
+
             foreach (var job in _jobs)
             {
-                job.LoopCancellationTokenSource?.Cancel();
-                stoppedCount++;
+                if (job.LoopCancellationTokenSource != null)
+                {
+                    jobCtsList.Add(job.LoopCancellationTokenSource);
+                    job.LoopCancellationTokenSource = null;
+                }
+
+                if (job.LoopTask != null)
+                {
+                    loopTasks.Add(job.LoopTask);
+                }
             }
         }
 
-        _logger.LogInformation("调度器已停止, 共停止了 {Count} 个任务的调度", stoppedCount);
+        _logger.LogInformation("正在停止调度器...");
+
+        // 锁外取消所有任务的调度循环
+        CancelSafely(globalCtsToCancel);
+        foreach (var cts in jobCtsList)
+        {
+            CancelSafely(cts);
+        }
+
+        // 待关联循环全部退出后再释放全局 CTS, 避免 Stop/Start 循环泄漏或并发 ObjectDisposedException
+        if (globalCtsToCancel != null)
+        {
+            if (loopTasks.Count == 0)
+            {
+                globalCtsToCancel.Dispose();
+            }
+            else
+            {
+                _ = Task.WhenAll(loopTasks).ContinueWith(
+                    static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                    globalCtsToCancel,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default
+                );
+            }
+        }
+
+        _logger.LogInformation("调度器已停止, 共停止了 {Count} 个任务的调度", jobCount);
     }
 
     #endregion
@@ -426,40 +488,7 @@ public class LunariumScheduler : IAsyncDisposable
         // 停止调度
         Stop();
 
-        // 等待所有任务完成
-        _logger.LogInformation("等待所有任务执行完成...");
-
-        List<Task> tasksToWait;
-        lock (_lock)
-        {
-            tasksToWait = _jobs
-                .Select(j => j.WaitForCompletionAsync())
-                .ToList();
-        }
-
-        try
-        {
-            var timeoutTask = Task.Delay(TimeSpan.FromSeconds(30));
-            var completedTask = await Task.WhenAny(
-                Task.WhenAll(tasksToWait),
-                timeoutTask
-            );
-
-            if (completedTask == timeoutTask)
-            {
-                _logger.LogWarning("等待任务完成超时(30秒)，强制继续清理");
-            }
-            else
-            {
-                _logger.LogInformation("所有任务已完成");
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "等待任务完成时发生错误");
-        }
-
-        // 等待所有调度循环结束(异步等待, 超时 5 秒)
+        // 先等待所有调度循环退出(超时 5 秒), 确保不再有新执行被派发
         List<Task> loopTasks;
         lock (_lock)
         {
@@ -473,7 +502,7 @@ public class LunariumScheduler : IAsyncDisposable
         {
             try
             {
-                await Task.WhenAll(loopTasks).WaitAsync(TimeSpan.FromSeconds(5));
+                await Task.WhenAll(loopTasks).WaitAsync(TimeSpan.FromSeconds(5), _timeProvider);
             }
             catch (Exception ex)
             {
@@ -481,17 +510,44 @@ public class LunariumScheduler : IAsyncDisposable
             }
         }
 
-        // 释放取消令牌
-        _globalCancellationTokenSource?.Dispose();
-        _globalCancellationTokenSource = null;
+        // 再等待所有在途任务执行完成(超时 30 秒)
+        _logger.LogInformation("等待所有任务执行完成...");
 
-        // 清空任务列表
+        List<Task> tasksToWait;
         lock (_lock)
         {
-            foreach (var job in _jobs)
+            tasksToWait = _jobs
+                .Select(j => j.WaitForCompletionAsync())
+                .ToList();
+        }
+
+        try
+        {
+            using var timeoutCts = new CancellationTokenSource();
+            var timeoutTask = Task.Delay(TimeSpan.FromSeconds(30), _timeProvider, timeoutCts.Token);
+            var completedTask = await Task.WhenAny(
+                Task.WhenAll(tasksToWait),
+                timeoutTask
+            );
+
+            if (completedTask == timeoutTask)
             {
-                job.LoopCancellationTokenSource?.Dispose();
+                _logger.LogWarning("等待任务完成超时(30秒)，强制继续清理");
             }
+            else
+            {
+                timeoutCts.Cancel();
+                _logger.LogInformation("所有任务已完成");
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "等待任务完成时发生错误");
+        }
+
+        // 清空任务列表与互斥门(各循环的 CTS 由对应循环退出时自行释放)
+        lock (_lock)
+        {
             _jobs.Clear();
             _groupGates.Clear();
         }
@@ -520,13 +576,12 @@ public class LunariumScheduler : IAsyncDisposable
         JobOptions? options,
         bool isAsync)
     {
-        // 创建任务信息对象(选项校验也在构造函数内完成)
-        var scheduledJob = new ScheduledJob(jobType, cronExpression, name, timeZone, options);
+        // 创建任务信息对象(选项与接口互斥校验均在构造函数内完成)
+        var scheduledJob = new ScheduledJob(jobType, cronExpression, name, timeZone, options, _timeProvider);
 
         bool startImmediately;
-        CancellationToken loopCancellationToken = default;
 
-        // 线程安全地检查重复注册并添加
+        // 线程安全地检查重复注册、添加并在运行态原子启动调度循环
         lock (_lock)
         {
             // 同类型任务不允许重复注册(契约明确, 立即报错)
@@ -549,11 +604,11 @@ public class LunariumScheduler : IAsyncDisposable
 
             _jobs.Add(scheduledJob);
 
-            // 如果调度器已经启动, 新任务需要立即创建调度
+            // 如果调度器已经启动, 在同一把锁内立即为新任务创建调度循环, 避免与并发 Remove/Stop 竞态
             startImmediately = _isRunning && _globalCancellationTokenSource != null;
             if (startImmediately)
             {
-                loopCancellationToken = _globalCancellationTokenSource!.Token;
+                StartJobLoopLocked(scheduledJob, _globalCancellationTokenSource!.Token);
             }
         }
 
@@ -578,7 +633,6 @@ public class LunariumScheduler : IAsyncDisposable
 
         if (startImmediately)
         {
-            StartJobLoop(scheduledJob, loopCancellationToken);
             _logger.LogDebug(
                 "调度器正在运行, 立即为任务 {JobName} 创建调度",
                 scheduledJob.Name
@@ -597,7 +651,7 @@ public class LunariumScheduler : IAsyncDisposable
         {
             if (!_groupGates.TryGetValue(group, out var gate))
             {
-                gate = new JobGroupGate();
+                gate = new JobGroupGate(_timeProvider);
                 _groupGates.Add(group, gate);
             }
 
@@ -606,31 +660,42 @@ public class LunariumScheduler : IAsyncDisposable
     }
 
     /// <summary>
-    /// 启动任务的调度循环
+    /// 启动任务的调度循环(调用方必须持有 _lock)
     /// </summary>
     /// <param name="scheduledJob">要调度的任务</param>
     /// <param name="cancellationToken">取消令牌</param>
-    private void StartJobLoop(ScheduledJob scheduledJob, CancellationToken cancellationToken)
+    internal void StartJobLoopLocked(ScheduledJob scheduledJob, CancellationToken cancellationToken)
     {
-        // 释放上一次调度循环遗留的取消令牌源, 避免 Stop/Start 循环泄漏
-        scheduledJob.LoopCancellationTokenSource?.Dispose();
-        scheduledJob.LoopCancellationTokenSource = null;
-
         // 如果取消令牌已请求, 不再启动(避免以已取消令牌启动导致状态混乱)
         if (cancellationToken.IsCancellationRequested)
         {
             return;
         }
 
-        // 为每个任务创建独立的取消令牌源
+        // 为每个任务创建独立的取消令牌源(由该循环在退出时自行释放, 避免外部并发 Dispose)
         var jobCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         scheduledJob.LoopCancellationTokenSource = jobCts;
 
-        // 启动调度循环
+        // 不向 Task.Run 传入 jobCts.Token, 确保 finally 一定运行并释放 jobCts
         scheduledJob.LoopTask = Task.Run(async () =>
         {
-            await RunJobLoopAsync(scheduledJob, jobCts.Token);
-        }, jobCts.Token);
+            try
+            {
+                await RunJobLoopAsync(scheduledJob, jobCts.Token);
+            }
+            finally
+            {
+                lock (_lock)
+                {
+                    if (ReferenceEquals(scheduledJob.LoopCancellationTokenSource, jobCts))
+                    {
+                        scheduledJob.LoopCancellationTokenSource = null;
+                    }
+                }
+
+                jobCts.Dispose();
+            }
+        });
     }
 
     /// <summary>
@@ -640,13 +705,20 @@ public class LunariumScheduler : IAsyncDisposable
     /// <param name="cancellationToken">取消令牌</param>
     private async Task RunJobLoopAsync(ScheduledJob scheduledJob, CancellationToken cancellationToken)
     {
+        DateTimeOffset? lastScheduledFor = null;
+
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                // 计算下次执行时间
+                // 以当前时间与上次计划时间的较大值为基准计算下一次命中, 避免时钟轻微回拨导致同分钟重复触发
+                var now = _timeProvider.GetUtcNow();
+                var searchFrom = lastScheduledFor.HasValue && lastScheduledFor.Value > now
+                    ? lastScheduledFor.Value
+                    : now;
+
                 var nextOccurrence = scheduledJob.CronExpression.GetNextOccurrence(
-                    DateTimeOffset.UtcNow,
+                    searchFrom,
                     scheduledJob.TimeZone
                 );
 
@@ -676,7 +748,7 @@ public class LunariumScheduler : IAsyncDisposable
                 // 等待到执行时间(自动分片, 支持任意长间隔)
                 try
                 {
-                    await WaitUntilAsync(nextOccurrence.Value, cancellationToken);
+                    await WaitUntilAsync(nextOccurrence.Value, _timeProvider, cancellationToken);
                 }
                 catch (OperationCanceledException)
                 {
@@ -693,8 +765,10 @@ public class LunariumScheduler : IAsyncDisposable
                     break;
                 }
 
-                // 执行任务
-                await ExecuteJobWithTrackingAsync(scheduledJob, nextOccurrence.Value, cancellationToken);
+                lastScheduledFor = nextOccurrence.Value;
+
+                // 非阻塞派发本次执行, 调度循环继续推进到下一次命中; 若上一次尚未结束则记录跳过
+                DispatchJobExecution(scheduledJob, nextOccurrence.Value, cancellationToken);
             }
         }
         catch (Exception ex)
@@ -708,23 +782,36 @@ public class LunariumScheduler : IAsyncDisposable
     }
 
     /// <summary>
-    /// 执行任务并追踪(统一入口)
+    /// 非阻塞派发单次任务执行并进行重入检查与运行追踪
     /// </summary>
-    /// <param name="scheduledJob">要执行的任务</param>
-    /// <param name="scheduledFor">本次执行的计划时间(UTC 瞬时)</param>
-    /// <param name="cancellationToken">取消令牌</param>
-    private async Task ExecuteJobWithTrackingAsync(
+    private void DispatchJobExecution(
         ScheduledJob scheduledJob,
         DateTimeOffset scheduledFor,
         CancellationToken cancellationToken)
     {
         // 检查任务是否正在运行
-        if (!scheduledJob.TryBeginExecution())
+        if (!scheduledJob.TryBeginExecution(out var executionId))
         {
             RecordSkip(scheduledJob, "上一次执行尚未结束");
             return;
         }
 
+        // 启动包含互斥门等待、任务执行与 finally 清理在内的完整追踪任务
+        var runTask = ExecuteJobWithTrackingAsync(scheduledJob, scheduledFor, cancellationToken);
+        scheduledJob.SetRunningTask(executionId, runTask);
+    }
+
+    /// <summary>
+    /// 执行任务并追踪(统一入口, 调用方已通过 TryBeginExecution 占位)
+    /// </summary>
+    /// <param name="scheduledJob">要执行的任务</param>
+    /// <param name="scheduledFor">本次执行的计划时间(UTC 瞬时)</param>
+    /// <param name="cancellationToken">取消令牌</param>
+    internal async Task ExecuteJobWithTrackingAsync(
+        ScheduledJob scheduledJob,
+        DateTimeOffset scheduledFor,
+        CancellationToken cancellationToken)
+    {
         IDisposable? gateLease = null;
 
         try
@@ -776,7 +863,7 @@ public class LunariumScheduler : IAsyncDisposable
                 }
             }
 
-            // 采集本次执行的上下文, 并把 NextRun 推进到本次之后的下一次执行时间
+            // 采集本次执行的上下文, 并确保 NextRun 至少推进到本次之后的下一次执行时间
             var executionContext = CreateExecutionContext(scheduledJob, scheduledFor);
 
             Task executionTask;
@@ -797,17 +884,14 @@ public class LunariumScheduler : IAsyncDisposable
                 );
             }
 
-            // 追踪任务
-            scheduledJob.SetRunningTask(executionTask);
-
-            // 等待任务完成(但不阻塞调度循环)
+            // 等待任务完成以归还互斥门并复位执行状态
             try
             {
-                await executionTask;
+                await executionTask.ConfigureAwait(false);
             }
             catch
             {
-                // 异常已在 ExecuteJob/ExecuteJobAsync 中处理
+                // 异常已在 ExecuteJob/ExecuteJobAsync 中处理(或 Task.Run 启动前被取消)
             }
         }
         finally
@@ -840,8 +924,8 @@ public class LunariumScheduler : IAsyncDisposable
     /// 采集单次执行的上下文
     /// </summary>
     /// <remarks>
-    /// 同时把任务的 NextRun 从本次计划时间推进到下一次命中: 执行期间通过 GetJob/GetJobs 查询到的不再是已经过去的时刻。
-    /// 执行结束后调度循环会以当前时间为基准重新计算, 因此这里只是提前给出一个估算值。
+    /// 确保任务的 NextRun 至少已推进到本次之后的下一次命中: 执行期间通过 GetJob/GetJobs 查询到的不再是已经过去的时刻;
+    /// 若调度循环已将其推进到更晚时刻(例如互斥组等待跨越了多个周期), 则保持更晚时刻不回退。
     /// </remarks>
     /// <param name="scheduledJob">任务</param>
     /// <param name="scheduledFor">本次执行的计划时间(UTC 瞬时)</param>
@@ -849,12 +933,20 @@ public class LunariumScheduler : IAsyncDisposable
     private JobExecutionContext CreateExecutionContext(ScheduledJob scheduledJob, DateTimeOffset scheduledFor)
     {
         // 以本次计划时间为基准取下一跳, 保证「下次执行」相对本次执行
-        var nextRun = scheduledJob.CronExpression.GetNextOccurrence(scheduledFor, scheduledJob.TimeZone);
+        var minNextRun = scheduledJob.CronExpression.GetNextOccurrence(scheduledFor, scheduledJob.TimeZone);
 
         JobInfo snapshot;
         lock (_lock)
         {
-            scheduledJob.NextRun = nextRun;
+            if (minNextRun.HasValue && (!scheduledJob.NextRun.HasValue || scheduledJob.NextRun.Value < minNextRun.Value))
+            {
+                scheduledJob.NextRun = minNextRun;
+            }
+            else if (!minNextRun.HasValue && scheduledJob.NextRun.HasValue && scheduledJob.NextRun.Value <= scheduledFor)
+            {
+                scheduledJob.NextRun = null;
+            }
+
             snapshot = new JobInfo(scheduledJob);
         }
 
@@ -874,10 +966,10 @@ public class LunariumScheduler : IAsyncDisposable
             scheduledJob.JobType.Name
         );
 
-        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var startTimestamp = _timeProvider.GetTimestamp();
         var history = new JobExecutionHistory
         {
-            ExecutedAt = DateTimeOffset.UtcNow
+            ExecutedAt = _timeProvider.GetUtcNow()
         };
 
         try
@@ -897,31 +989,25 @@ public class LunariumScheduler : IAsyncDisposable
             // 执行任务
             job.Execute();
 
-            stopwatch.Stop();
+            var elapsed = _timeProvider.GetElapsedTime(startTimestamp);
 
             // 记录成功
             history.Success = true;
-            history.Duration = stopwatch.Elapsed;
-
-            // 更新最后执行时间(与查询方的 _lock 保护一致, 避免撕裂读)
-            lock (_lock)
-            {
-                scheduledJob.LastRun = DateTimeOffset.UtcNow;
-            }
+            history.Duration = elapsed;
 
             _logger.LogInformation(
                 "任务执行成功: {JobName}, 耗时: {Elapsed:0.00}ms",
                 scheduledJob.Name,
-                stopwatch.Elapsed.TotalMilliseconds
+                elapsed.TotalMilliseconds
             );
         }
         catch (Exception ex)
         {
-            stopwatch.Stop();
+            var elapsed = _timeProvider.GetElapsedTime(startTimestamp);
 
             // 记录失败
             history.Success = false;
-            history.Duration = stopwatch.Elapsed;
+            history.Duration = elapsed;
             history.ErrorMessage = ex.Message;
             history.StackTrace = ex.StackTrace;
 
@@ -930,11 +1016,17 @@ public class LunariumScheduler : IAsyncDisposable
                 ex,
                 "任务执行失败: {JobName}, 耗时: {Elapsed:0.00}ms",
                 scheduledJob.Name,
-                stopwatch.Elapsed.TotalMilliseconds
+                elapsed.TotalMilliseconds
             );
         }
         finally
         {
+            // 无论成功或失败, 均更新最后执行时间(与查询方的 _lock 保护一致, 避免撕裂读)
+            lock (_lock)
+            {
+                scheduledJob.LastRun = _timeProvider.GetUtcNow();
+            }
+
             // 记录执行历史
             scheduledJob.RecordExecution(history);
         }
@@ -953,10 +1045,10 @@ public class LunariumScheduler : IAsyncDisposable
             scheduledJob.JobType.Name
         );
 
-        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var startTimestamp = _timeProvider.GetTimestamp();
         var history = new JobExecutionHistory
         {
-            ExecutedAt = DateTimeOffset.UtcNow
+            ExecutedAt = _timeProvider.GetUtcNow()
         };
 
         try
@@ -964,8 +1056,8 @@ public class LunariumScheduler : IAsyncDisposable
             // 让任务(含其构造函数)能通过 JobExecutionContext.Current 读到本次执行的信息
             using var contextScope = JobExecutionContext.Enter(executionContext);
 
-            // 创建作用域
-            using var scope = _serviceProvider.CreateScope();
+            // 创建异步作用域, 兼容仅实现 IAsyncDisposable 的 Scoped 服务
+            await using var scope = _serviceProvider.CreateAsyncScope();
 
             // 从 DI 容器获取任务实例
             var jobInstance = scope.ServiceProvider.GetRequiredService(scheduledJob.JobType);
@@ -976,31 +1068,25 @@ public class LunariumScheduler : IAsyncDisposable
             // 异步执行任务
             await job.ExecuteAsync();
 
-            stopwatch.Stop();
+            var elapsed = _timeProvider.GetElapsedTime(startTimestamp);
 
             // 记录成功
             history.Success = true;
-            history.Duration = stopwatch.Elapsed;
-
-            // 更新最后执行时间(与查询方的 _lock 保护一致, 避免撕裂读)
-            lock (_lock)
-            {
-                scheduledJob.LastRun = DateTimeOffset.UtcNow;
-            }
+            history.Duration = elapsed;
 
             _logger.LogInformation(
                 "异步任务执行成功: {JobName}, 耗时: {Elapsed:0.00}ms",
                 scheduledJob.Name,
-                stopwatch.Elapsed.TotalMilliseconds
+                elapsed.TotalMilliseconds
             );
         }
         catch (Exception ex)
         {
-            stopwatch.Stop();
+            var elapsed = _timeProvider.GetElapsedTime(startTimestamp);
 
             // 记录失败
             history.Success = false;
-            history.Duration = stopwatch.Elapsed;
+            history.Duration = elapsed;
             history.ErrorMessage = ex.Message;
             history.StackTrace = ex.StackTrace;
 
@@ -1009,11 +1095,17 @@ public class LunariumScheduler : IAsyncDisposable
                 ex,
                 "异步任务执行失败: {JobName}, 耗时: {Elapsed:0.00}ms",
                 scheduledJob.Name,
-                stopwatch.Elapsed.TotalMilliseconds
+                elapsed.TotalMilliseconds
             );
         }
         finally
         {
+            // 无论成功或失败, 均更新最后执行时间(与查询方的 _lock 保护一致, 避免撕裂读)
+            lock (_lock)
+            {
+                scheduledJob.LastRun = _timeProvider.GetUtcNow();
+            }
+
             // 记录执行历史
             scheduledJob.RecordExecution(history);
         }
@@ -1024,6 +1116,26 @@ public class LunariumScheduler : IAsyncDisposable
     #region 私有方法 - 辅助工具
 
     /// <summary>
+    /// 安全取消指定的取消令牌源(忽略已释放场景)
+    /// </summary>
+    private static void CancelSafely(CancellationTokenSource? cts)
+    {
+        if (cts == null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 目标循环恰好已自然退出并释放了自身的 CTS
+        }
+    }
+
+    /// <summary>
     /// 等待直到指定时间(自动分片, 支持任意长间隔)
     /// </summary>
     /// <remarks>
@@ -1031,12 +1143,16 @@ public class LunariumScheduler : IAsyncDisposable
     /// 分片期间每次醒来都会重新计算剩余时间, 对系统时钟调整也具有自适应性。
     /// </remarks>
     /// <param name="target">目标时间(UTC 瞬时)</param>
+    /// <param name="timeProvider">时间提供器</param>
     /// <param name="cancellationToken">取消令牌</param>
-    private static async Task WaitUntilAsync(DateTimeOffset target, CancellationToken cancellationToken)
+    internal static async Task WaitUntilAsync(
+        DateTimeOffset target,
+        TimeProvider timeProvider,
+        CancellationToken cancellationToken)
     {
         while (true)
         {
-            var remaining = target - DateTimeOffset.UtcNow;
+            var remaining = target - timeProvider.GetUtcNow();
 
             if (remaining <= TimeSpan.Zero)
             {
@@ -1044,7 +1160,7 @@ public class LunariumScheduler : IAsyncDisposable
             }
 
             var chunk = remaining > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : remaining;
-            await Task.Delay(chunk, cancellationToken);
+            await Task.Delay(chunk, timeProvider, cancellationToken);
         }
     }
 

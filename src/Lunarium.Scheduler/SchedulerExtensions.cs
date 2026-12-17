@@ -27,6 +27,7 @@ public static class SchedulerExtensions
         string? name = null,
         TimeZoneInfo? timeZone = null) where TJob : IJob
     {
+        ArgumentNullException.ThrowIfNull(scheduler);
         ValidateTime(hour, minute);
         var cron = $"{minute} {hour} * * *";
         scheduler.Schedule<TJob>(cron, name, timeZone);
@@ -52,6 +53,7 @@ public static class SchedulerExtensions
         string? name = null,
         TimeZoneInfo? timeZone = null) where TJob : IJob
     {
+        ArgumentNullException.ThrowIfNull(scheduler);
         ValidateTime(hour, minute);
         // Cron: 星期日 = 0, 星期一 = 1, ..., 星期六 = 6
         var dayNum = (int)dayOfWeek;
@@ -79,6 +81,7 @@ public static class SchedulerExtensions
         string? name = null,
         TimeZoneInfo? timeZone = null) where TJob : IJob
     {
+        ArgumentNullException.ThrowIfNull(scheduler);
         ValidateTime(hour, minute);
         if (day < 1 || day > 31)
         {
@@ -110,6 +113,7 @@ public static class SchedulerExtensions
         string? name = null,
         TimeZoneInfo? timeZone = null) where TJob : IJob
     {
+        ArgumentNullException.ThrowIfNull(scheduler);
         if (intervalMinutes < 1 || intervalMinutes > 59)
         {
             throw new ArgumentOutOfRangeException(
@@ -137,6 +141,7 @@ public static class SchedulerExtensions
         string? name = null,
         TimeZoneInfo? timeZone = null) where TJob : IJob
     {
+        ArgumentNullException.ThrowIfNull(scheduler);
         if (minute < 0 || minute > 59)
         {
             throw new ArgumentOutOfRangeException(nameof(minute), "分钟必须在 0-59 之间");
@@ -167,6 +172,7 @@ public static class SchedulerExtensions
         string? name = null,
         TimeZoneInfo? timeZone = null) where TJob : IAsyncJob
     {
+        ArgumentNullException.ThrowIfNull(scheduler);
         ValidateTime(hour, minute);
         var cron = $"{minute} {hour} * * *";
         scheduler.ScheduleAsync<TJob>(cron, name, timeZone);
@@ -192,6 +198,7 @@ public static class SchedulerExtensions
         string? name = null,
         TimeZoneInfo? timeZone = null) where TJob : IAsyncJob
     {
+        ArgumentNullException.ThrowIfNull(scheduler);
         ValidateTime(hour, minute);
         var dayNum = (int)dayOfWeek;
         var cron = $"{minute} {hour} * * {dayNum}";
@@ -218,6 +225,7 @@ public static class SchedulerExtensions
         string? name = null,
         TimeZoneInfo? timeZone = null) where TJob : IAsyncJob
     {
+        ArgumentNullException.ThrowIfNull(scheduler);
         ValidateTime(hour, minute);
         if (day < 1 || day > 31)
         {
@@ -243,6 +251,7 @@ public static class SchedulerExtensions
         string? name = null,
         TimeZoneInfo? timeZone = null) where TJob : IAsyncJob
     {
+        ArgumentNullException.ThrowIfNull(scheduler);
         if (intervalMinutes < 1 || intervalMinutes > 59)
         {
             throw new ArgumentOutOfRangeException(
@@ -270,6 +279,7 @@ public static class SchedulerExtensions
         string? name = null,
         TimeZoneInfo? timeZone = null) where TJob : IAsyncJob
     {
+        ArgumentNullException.ThrowIfNull(scheduler);
         if (minute < 0 || minute > 59)
         {
             throw new ArgumentOutOfRangeException(nameof(minute), "分钟必须在 0-59 之间");

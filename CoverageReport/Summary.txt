@@ -1,0 +1,18 @@
+Summary
+  Cobertura reports merged: 2
+  Classes: 10
+  Line coverage:   98.9% (1224 of 1237)
+  Branch coverage: 98.0% (287 of 293)
+  Method coverage: 100.0% (139 of 139)
+
+Per-Class Line Coverage:
+  Lunarium.Scheduler.Internal.JobGateResult            100.0% (6/6)
+  Lunarium.Scheduler.Internal.JobGroupGate              95.4% (124/130)
+  Lunarium.Scheduler.LunariumScheduler                  99.1% (627/633)
+  Lunarium.Scheduler.Models.JobExecutionContext        100.0% (26/26)
+  Lunarium.Scheduler.Models.JobExecutionHistory        100.0% (5/5)
+  Lunarium.Scheduler.Models.JobGroupInfo               100.0% (11/11)
+  Lunarium.Scheduler.Models.JobInfo                     99.3% (133/134)
+  Lunarium.Scheduler.Models.JobOptions                 100.0% (6/6)
+  Lunarium.Scheduler.Models.ScheduledJob               100.0% (186/186)
+  Lunarium.Scheduler.SchedulerExtensions               100.0% (100/100)

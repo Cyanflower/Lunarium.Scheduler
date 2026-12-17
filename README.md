@@ -92,7 +92,7 @@ dotnet add package Lunarium.Scheduler
 或使用项目引用：
 
 ```xml
-<ProjectReference Include="../Lunarium.Scheduler/Lunarium.Scheduler.csproj" />
+<ProjectReference Include="../Lunarium.Scheduler/src/Lunarium.Scheduler/Lunarium.Scheduler.csproj" />
 ```
 
 ## 🚀 快速开始

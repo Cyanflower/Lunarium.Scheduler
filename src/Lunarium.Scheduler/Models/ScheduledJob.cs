@@ -96,6 +96,16 @@ public class ScheduledJob
     private string? _lastSkipReason;
 
     /// <summary>
+    /// 时间提供器(用于记录跳过时间等, 默认系统时钟)
+    /// </summary>
+    private readonly TimeProvider _timeProvider;
+
+    /// <summary>
+    /// 执行代际编号, 用于防止快速结束的执行与 SetRunningTask 竞态
+    /// </summary>
+    private long _executionId;
+
+    /// <summary>
     /// 用于同步任务执行的锁对象
     /// </summary>
     private readonly object _executionLock = new object();
@@ -128,7 +138,7 @@ public class ScheduledJob
     /// <summary>
     /// 创建一个已调度的任务
     /// </summary>
-    /// <param name="jobType">任务类型, 必须实现 IJob 或 IAsyncJob</param>
+    /// <param name="jobType">任务类型, 必须实现 IJob 或 IAsyncJob (不可同时实现两者)</param>
     /// <param name="cronExpression">Cron 表达式字符串</param>
     /// <param name="name">任务名称(可选)</param>
     /// <param name="timeZone">任务时区(可选), 默认为 UTC</param>
@@ -139,6 +149,20 @@ public class ScheduledJob
         string? name = null,
         TimeZoneInfo? timeZone = null,
         JobOptions? options = null)
+        : this(jobType, cronExpression, name, timeZone, options, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// 创建一个已调度的任务(内部构造, 支持注入时间提供器)
+    /// </summary>
+    internal ScheduledJob(
+        Type jobType,
+        string cronExpression,
+        string? name,
+        TimeZoneInfo? timeZone,
+        JobOptions? options,
+        TimeProvider? timeProvider)
     {
         // 验证 jobType 不能为 null
         if (jobType == null)
@@ -146,7 +170,7 @@ public class ScheduledJob
             throw new ArgumentNullException(nameof(jobType), "任务类型不能为 null");
         }
 
-        // 验证任务类型必须实现 IJob 或 IAsyncJob
+        // 验证任务类型必须且只能实现 IJob 或 IAsyncJob 之一
         bool isJob = typeof(IJob).IsAssignableFrom(jobType);
         bool isAsyncJob = typeof(IAsyncJob).IsAssignableFrom(jobType);
 
@@ -154,6 +178,14 @@ public class ScheduledJob
         {
             throw new ArgumentException(
                 $"任务类型 {jobType.Name} 必须实现 IJob 或 IAsyncJob 接口",
+                nameof(jobType)
+            );
+        }
+
+        if (isJob && isAsyncJob)
+        {
+            throw new ArgumentException(
+                $"任务类型 {jobType.Name} 不能同时实现 IJob 和 IAsyncJob 接口",
                 nameof(jobType)
             );
         }
@@ -188,11 +220,17 @@ public class ScheduledJob
         }
 
         // 赋值属性
+        _timeProvider = timeProvider ?? TimeProvider.System;
         JobType = jobType;
         CronExpression = parsedCron;
         Cron = cronExpression;
-        IsAsync = isAsyncJob;                       // 如果是 IAsyncJob 则为 true
-        Name = options?.Name ?? name ?? jobType.Name;                   // 如果没提供名称, 用类名
+        IsAsync = isAsyncJob;
+        // 空白任务名自动回退, 避免产生无法按名查询或移除的任务
+        Name = !string.IsNullOrWhiteSpace(options?.Name)
+            ? options.Name
+            : !string.IsNullOrWhiteSpace(name)
+                ? name
+                : jobType.Name;
         TimeZone = options?.TimeZone ?? timeZone ?? TimeZoneInfo.Utc;   // 如果没提供时区, 默认为 UTC
         IsRunning = false;
 
@@ -210,13 +248,23 @@ public class ScheduledJob
     /// <returns>如果成功开始执行返回 true, 否则返回 false</returns>
     public bool TryBeginExecution()
     {
+        return TryBeginExecution(out _);
+    }
+
+    /// <summary>
+    /// 尝试开始执行并返回本次执行的代际编号
+    /// </summary>
+    internal bool TryBeginExecution(out long executionId)
+    {
         lock (_executionLock)
         {
             if (IsRunning)
             {
+                executionId = 0;
                 return false;
             }
             IsRunning = true;
+            executionId = ++_executionId;
             return true;
         }
     }
@@ -233,6 +281,22 @@ public class ScheduledJob
         }
     }
     
+    /// <summary>
+    /// 设置正在运行的任务(用于追踪, 仅当对应代际仍在运行时生效)
+    /// </summary>
+    /// <param name="executionId">执行代际编号</param>
+    /// <param name="task">正在执行的任务</param>
+    internal void SetRunningTask(long executionId, Task task)
+    {
+        lock (_executionLock)
+        {
+            if (IsRunning && _executionId == executionId)
+            {
+                _runningTask = task;
+            }
+        }
+    }
+
     /// <summary>
     /// 设置正在运行的任务(用于追踪)
     /// </summary>
@@ -382,7 +446,7 @@ public class ScheduledJob
         lock (_executionLock)
         {
             _skippedCount++;
-            _lastSkippedAt = DateTimeOffset.UtcNow;
+            _lastSkippedAt = _timeProvider.GetUtcNow();
             _lastSkipReason = reason;
         }
     }

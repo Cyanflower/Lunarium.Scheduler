@@ -1,0 +1,10 @@
+[Lunarium.Scheduler.Internal.JobGroupGate] UncoveredLine: 193, 194, 195, 255, 256, 257
+[Lunarium.Scheduler.Internal.JobGroupGate] PartialBranch(L192): 1/2
+[Lunarium.Scheduler.Internal.JobGroupGate] PartialBranch(L254): 1/2
+[Lunarium.Scheduler.LunariumScheduler] PartialBranch(L255): 1/2
+[Lunarium.Scheduler.LunariumScheduler/<DisposeAsync>d__26] UncoveredLine: 543, 544, 545, 546
+[Lunarium.Scheduler.LunariumScheduler/<RunJobLoopAsync>d__30] UncoveredLine: 764, 765
+[Lunarium.Scheduler.LunariumScheduler/<RunJobLoopAsync>d__30] PartialBranch(L716): 3/4
+[Lunarium.Scheduler.LunariumScheduler/<RunJobLoopAsync>d__30] PartialBranch(L763): 1/2
+[Lunarium.Scheduler.Models.JobInfo] UncoveredLine: 325
+[Lunarium.Scheduler.Models.JobInfo] PartialBranch(L321): 3/4

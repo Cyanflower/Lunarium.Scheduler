@@ -63,9 +63,23 @@ internal readonly struct JobGateResult
 internal sealed class JobGroupGate
 {
     /// <summary>
+    /// 时间提供器(默认使用系统时钟, 测试时可注入 FakeTimeProvider)
+    /// </summary>
+    private readonly TimeProvider _timeProvider;
+
+    /// <summary>
     /// 保护门状态的锁
     /// </summary>
     private readonly object _lock = new object();
+
+    /// <summary>
+    /// 创建互斥门
+    /// </summary>
+    /// <param name="timeProvider">时间提供器(可选, 默认使用系统时钟)</param>
+    public JobGroupGate(TimeProvider? timeProvider = null)
+    {
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
 
     /// <summary>
     /// 正在持有门的任务数量(按优先级分组)
@@ -122,7 +136,7 @@ internal sealed class JobGroupGate
             if (waitTimeout.HasValue)
             {
                 await waiter.Completion.Task
-                    .WaitAsync(waitTimeout.Value, cancellationToken)
+                    .WaitAsync(waitTimeout.Value, _timeProvider, cancellationToken)
                     .ConfigureAwait(false);
             }
             else

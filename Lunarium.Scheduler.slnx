@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Lunarium.Scheduler/Lunarium.Scheduler.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Lunarium.Scheduler.Tests/Lunarium.Scheduler.Tests.csproj" />
+    <Project Path="tests/Lunarium.Scheduler.IntegrationTests/Lunarium.Scheduler.IntegrationTests.csproj" />
+  </Folder>
+</Solution>
